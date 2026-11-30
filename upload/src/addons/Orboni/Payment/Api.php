@@ -19,7 +19,7 @@ use GuzzleHttp\Exception\GuzzleException;
  */
 class Api
 {
-    const VERSION = '1.0.1';
+    const VERSION = '1.0.2';
 
     const SESSION_ID = '/^cs_(live|test)_[A-Za-z0-9]+$/';
 

@@ -158,9 +158,12 @@ class Orboni extends AbstractProvider
 
     /**
      * One purchase read back and settled, outside a webhook: the member's
-     * return and the cron.
+     * return and the cron. A failure is logged, not thrown: nothing of it is
+     * kept, and the webhook or the cron's next turn tries it again.
+     *
+     * @return bool false when it failed
      */
-    public function recheck(Payment $payment, ?PurchaseRequest $purchaseRequest = null, ?PaymentProfile $paymentProfile = null)
+    public function recheck(Payment $payment, ?PurchaseRequest $purchaseRequest = null, ?PaymentProfile $paymentProfile = null): bool
     {
         $state = new CallbackState;
         if ($purchaseRequest !== null) {
@@ -175,32 +178,33 @@ class Orboni extends AbstractProvider
 
         $profile = $state->getPaymentProfile();
         if (! $state->getPurchaseRequest() || ! $profile) {
-            return;
+            return true;
         }
+
+        $requestKey = $payment->request_key;
+        $state->requestKey = $requestKey;
 
         try {
-            $state->session = (new Api(isset($profile->options['secret_key']) ? (string) $profile->options['secret_key'] : ''))->getSession($payment->session_id);
-        } catch (ApiException $e) {
-            $this->logError($payment->request_key, sprintf('Could not read session %s back: %s', $payment->session_id, $e->getMessage()));
+            if ($this->claim($state, $profile)
+                && $this->validateTransaction($state)
+                && $this->validatePurchasableHandler($state)
+                && $this->validatePurchaser($state)
+                && $this->validateCost($state)
+            ) {
+                $this->completeTransaction($state);
+            }
+            if ($state->logType) {
+                $this->log($state);
+            }
+        } catch (\Throwable $e) {
+            \XF::logException($e, true, 'Orboni, purchase '.$requestKey.' (tried again later): ');
+            $this->payments()->unlock($requestKey);
 
-            return;
+            return false;
         }
+        $this->payments()->unlock($requestKey);
 
-        if (! $this->claim($state)) {
-            return;
-        }
-
-        if ($this->validateTransaction($state)
-            && $this->validatePurchasableHandler($state)
-            && $this->validatePurchaser($state)
-            && $this->validateCost($state)
-        ) {
-            $this->completeTransaction($state);
-        }
-        if ($state->logType) {
-            $this->log($state);
-        }
-        $this->payments()->unlock($payment->request_key);
+        return true;
     }
 
     public function setupCallback(Request $request)
@@ -280,17 +284,7 @@ class Orboni extends AbstractProvider
             return false;
         }
 
-        try {
-            $state->session = (new Api(isset($profile->options['secret_key']) ? (string) $profile->options['secret_key'] : ''))->getSession($state->sessionId);
-        } catch (ApiException $e) {
-            $state->logType = 'error';
-            $state->logMessage = sprintf('Could not read the session back (%s): Orboni sends it again.', $e->getMessage());
-            $state->httpCode = 503;
-
-            return false;
-        }
-
-        if (! $this->claim($state)) {
+        if (! $this->claim($state, $profile)) {
             $state->httpCode = $state->httpCode ?: 503;
 
             return false;
@@ -370,19 +364,38 @@ class Orboni extends AbstractProvider
     }
 
     /**
-     * XenForo grants or takes back the purchase; the payment records it only
-     * after, so a purchase XenForo failed on is tried again.
+     * XenForo grants or takes back the purchase, and the payment records it,
+     * in one database transaction: both are kept or neither. A purchase
+     * XenForo failed on is tried again, and none is granted twice. A failure
+     * is thrown: XenForo answers a webhook 500, and Orboni sends it again.
      */
     public function completeTransaction(CallbackState $state)
     {
-        parent::completeTransaction($state);
+        $db = \XF::db();
+        $db->beginTransaction();
 
-        $state->payment->bulkSet([
-            'granted' => $state->decision['granted'],
-            'changes' => $state->decision['changes'],
-            'state' => $state->decision['state'],
-        ]);
-        $state->payment->save();
+        try {
+            $state->payment->bulkSet([
+                'granted' => $state->decision['granted'],
+                'changes' => $state->decision['changes'],
+                'state' => $state->decision['state'],
+            ]);
+            $state->payment->save(true, false);
+            parent::completeTransaction($state);
+            // All: what XenForo catches (the receipt, another add-on's work) may have left its own open.
+            $db->commitAll();
+
+            // Or it was a deadlock, which undoes the whole transaction.
+            if (! $this->payments()->isKept($state->payment)) {
+                throw new \RuntimeException('The database did not keep the purchase.');
+            }
+        } catch (\Throwable $e) {
+            $db->rollbackAll();
+            $this->payments()->unlock((string) $state->requestKey);
+
+            throw $e;
+        }
+
         if ($state->note !== '' && $state->logType) {
             $state->logMessage = trim($state->logMessage.' '.$state->note);
         }
@@ -418,10 +431,12 @@ class Orboni extends AbstractProvider
     }
 
     /**
-     * The purchase's lock, and the purchase read fresh under it, for a session
-     * that is this purchase's. False, with the reason set, when either fails.
+     * The purchase's lock, and under it the purchase read fresh and its
+     * session read back: read before it, a session could be older than what
+     * another request settled meanwhile. False, with the reason set, when one
+     * of them fails.
      */
-    private function claim(CallbackState $state): bool
+    private function claim(CallbackState $state, PaymentProfile $profile): bool
     {
         $requestKey = (string) $state->requestKey;
         $payments = $this->payments();
@@ -433,7 +448,19 @@ class Orboni extends AbstractProvider
         }
 
         $payment = $payments->getFreshPayment($requestKey);
-        if (! $payment || ! Sync::belongs($payment, $state->session)) {
+        if ($payment) {
+            try {
+                $state->session = (new Api(isset($profile->options['secret_key']) ? (string) $profile->options['secret_key'] : ''))->getSession($payment->session_id);
+            } catch (ApiException $e) {
+                $payments->unlock($requestKey);
+                $state->logType = 'error';
+                $state->logMessage = sprintf('Could not read session %s back (%s): it is read again later.', $payment->session_id, $e->getMessage());
+                $state->httpCode = 503;
+
+                return false;
+            }
+        }
+        if (! $payment || ($state->sessionId && $payment->session_id !== $state->sessionId) || ! Sync::belongs($payment, $state->session)) {
             $payments->unlock($requestKey);
             $state->logType = 'error';
             $state->logMessage = 'The session read back is not this purchase\'s; left alone.';

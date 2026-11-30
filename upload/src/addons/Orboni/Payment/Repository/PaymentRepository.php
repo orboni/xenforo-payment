@@ -24,19 +24,42 @@ class PaymentRepository extends Repository
     const LOCK_WAIT = 5;
 
     /**
-     * Purchases worth reading again: not granted, their page open or closed
-     * less than two days ago (Orboni still sees a late payment), not read in
-     * the last `$recheck` seconds. The oldest read first.
+     * Purchases worth reading again, the oldest read first:
+     *
+     * - not granted, their page open or closed less than two days ago (Orboni
+     *   still sees a late payment), not read in the last `$recheck` seconds;
+     * - granted or taken back, their page closed less than four days ago (so
+     *   a late payment is watched for two), not read in the last `$settled`
+     *   seconds: the money may leave the chain, or come back.
      *
      * @return Finder
      */
-    public function findPaymentsToRecheck(int $recheck)
+    public function findPaymentsToRecheck(int $recheck, int $settled)
     {
         return $this->finder(Payment::class)
-            ->where('granted', Payment::PENDING)
-            ->where('expires_date', '>', \XF::$time - 2 * 86400)
-            ->where('checked_date', '<', \XF::$time - $recheck)
+            ->whereOr(
+                [
+                    ['granted', '=', Payment::PENDING],
+                    ['expires_date', '>', \XF::$time - 2 * 86400],
+                    ['checked_date', '<', \XF::$time - $recheck],
+                ],
+                [
+                    ['granted', '=', [Payment::GRANTED, Payment::TAKEN_BACK]],
+                    ['expires_date', '>', \XF::$time - 4 * 86400],
+                    ['checked_date', '<', \XF::$time - $settled],
+                ]
+            )
             ->order('checked_date');
+    }
+
+    /** Whether the database has what this payment records, after its transaction. */
+    public function isKept(Payment $payment): bool
+    {
+        return $this->finder(Payment::class)
+            ->where('request_key', $payment->request_key)
+            ->where('granted', $payment->granted)
+            ->where('changes', $payment->changes)
+            ->total() > 0;
     }
 
     /**

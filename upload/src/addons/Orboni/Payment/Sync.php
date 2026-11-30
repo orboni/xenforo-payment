@@ -21,15 +21,18 @@ use XF\Payment\CallbackState;
  *
  * - complete + paid → granted (XenForo's "payment received": the upgrade,
  *   its alert and the receipt email);
- * - granted, then no longer paid → taken back (XenForo's "reversed"): only
- *   when money that paid it left the chain, since a complete session is
- *   otherwise final; paid again → granted again ("reinstated");
+ * - granted, then money that paid it left the chain → taken back (XenForo's
+ *   "reversed"): the webhook says it, and so does the session, in case that
+ *   was lost. Not paid alone changes nothing: a complete session is otherwise
+ *   final. Paid again → granted again ("reinstated");
  * - on its way, part paid, held for review, expired → nothing granted, a line
  *   in the payment provider log saying so.
  */
 class Sync
 {
     const EXTRA = 'checkout.session.extra_received';
+
+    const REVERSED = 'checkout.session.payment_reversed';
 
     /** Orboni's network keys as people write them; a network added later reads as its key. */
     const CHAIN_NAMES = [
@@ -85,7 +88,9 @@ class Sync
 
         if ($granted === Payment::GRANTED) {
             if (! $paid) {
-                return array_merge($decision, [
+                $left = $event === self::REVERSED || (isset($session['review_reason']) && $session['review_reason'] === 'reversed');
+
+                return ! $left ? $decision : array_merge($decision, [
                     'result' => CallbackState::PAYMENT_REVERSED,
                     'transaction' => $id.'-reversed-'.($changes + 1),
                     'granted' => Payment::TAKEN_BACK,
